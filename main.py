@@ -148,17 +148,28 @@ class Converter:
         elif active.problem:
             details.append(fenn.text(active.problem, color="orange", wrap=True))
         else:
+            formats = [target for target in active.targets if not target.size_mb]
+            compression = [target for target in active.targets if target.size_mb]
             details.append(fenn.text("Output format", size="small", color="dim"))
-            details.append(fenn.grid(min(4, len(active.targets)), [
+            details.append(fenn.grid(min(4, len(formats)), [
                 fenn.button(
-                    f"target:{active.id}:{target.extension}", label=target.label,
+                    f"target:{active.id}:{target.key}", label=target.label,
                     primary=(active.target == target), width=0,
                 )
-                for target in active.targets
+                for target in formats
             ], gap=5))
+            if compression:
+                details.append(fenn.text("Compress to MP4", size="small", color="dim"))
+                details.append(fenn.grid(3, [
+                    fenn.button(
+                        f"target:{active.id}:{target.key}", label=f"≤ {target.label}",
+                        primary=(active.target == target), width=0,
+                    )
+                    for target in compression
+                ], gap=5))
             if active.target and any(
-                file.id != active.id and active.target.extension in {t.extension for t in file.targets}
-                and (not file.target or file.target.extension != active.target.extension)
+                file.id != active.id and any(t.key == active.target.key for t in file.targets)
+                and file.target != active.target
                 for file in self.pending.values()
             ):
                 details.append(fenn.button(f"apply:{active.id}", label="Apply to compatible files"))
@@ -332,15 +343,15 @@ class Converter:
     def set_target(self, control, active):
         prefix = f"target:{active.id}:"
         if control.startswith(prefix):
-            extension = control[len(prefix):]
+            key = control[len(prefix):]
             for target in active.targets:
-                if target.extension == extension:
+                if target.key == key:
                     active.target = target
                     break
         elif control == f"apply:{active.id}" and active.target:
             for file in self.pending.values():
                 for target in file.targets:
-                    if target.extension == active.target.extension:
+                    if target.key == active.target.key:
                         file.target = target
                         break
 
@@ -359,7 +370,8 @@ class Converter:
                 )
                 item = fenn.item(
                     result_id, path.name, subtitle="Click to open its folder",
-                    trailing=display_size(size), icon="check-circle",
+                    trailing=(f"{size / conversion.BYTES_PER_MB:.2f} MB" if file.target.size_mb
+                              else display_size(size)), icon="check-circle",
                 )
             except Exception as error:
                 item = fenn.item(result_id, file.path.name, subtitle=explain(error), icon="warning-circle")

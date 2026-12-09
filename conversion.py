@@ -24,6 +24,11 @@ class Target:
     label: str
     extension: str
     arguments: tuple[str, ...] = ()
+    size_mb: int | None = None
+
+    @property
+    def key(self):
+        return f"compress-{self.size_mb}" if self.size_mb else self.extension
 
 
 IMAGE_TARGETS = (
@@ -57,6 +62,8 @@ VIDEO_TARGETS = (
     Target("AVI", "avi", ("-c:v", "mpeg4", "-q:v", "4", "-c:a", "libmp3lame")),
     Target("GIF", "gif", ("-an", "-vf", "fps=12,scale='min(640,iw)':-1", "-loop", "0")),
 )
+COMPRESSION_TARGETS = tuple(Target(f"{size} MB", "mp4", size_mb=size) for size in (50, 20, 10))
+BYTES_PER_MB = 1_000_000
 MEDIA_INPUTS = set((
     "3g2 3gp aac ac3 aif aiff alac amr ape asf avi caf dv f4v flac flv m2ts m4a m4v "
     "mka mkv mov mp2 mp3 mp4 mpeg mpg mts mxf oga ogg ogv opus ra rm ts vob wav webm wma wmv wv"
@@ -159,6 +166,19 @@ def ffmpeg_input(ffmpeg, path):
     return [ffmpeg, "-hide_banner", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", str(path)]
 
 
+def media_info(ffmpeg, source, stopping):
+    _, details = run_tool(ffmpeg_input(ffmpeg, source), stopping, 20)
+    streams = re.findall(r"Stream #\d+:\d+[^\n]*?: (Audio|Video):([^\n]*)", details)
+    audio = any(kind == "Audio" for kind, _ in streams)
+    video = any(kind == "Video" and "attached pic" not in description for kind, description in streams)
+    match = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", details)
+    duration = 0.0
+    if match:
+        hours, minutes, seconds = map(float, match.groups())
+        duration = hours * 3600 + minutes * 60 + seconds
+    return audio, video, duration
+
+
 def image_format(target):
     return IMAGE_ENCODERS.get(target.extension, target.extension.upper())
 
@@ -201,13 +221,15 @@ def inspect(source, stopping):
     if ext not in MEDIA_INPUTS:
         raise ValueError("Unsupported or unreadable file.")
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    _, details = run_tool(ffmpeg_input(ffmpeg, source), stopping, 20)
-    streams = re.findall(r"Stream #\d+:\d+[^\n]*?: (Audio|Video):([^\n]*)", details)
-    audio = any(kind == "Audio" for kind, _ in streams)
-    video = any(kind == "Video" and "attached pic" not in description for kind, description in streams)
+    audio, video, duration = media_info(ffmpeg, source, stopping)
     if not audio and not video:
         raise ValueError("FFmpeg found no playable audio or video streams.")
     targets = (VIDEO_TARGETS if video else ()) + (AUDIO_TARGETS if audio else ())
+    if video and duration > 0:
+        source_size = source.stat().st_size
+        targets += tuple(
+            target for target in COMPRESSION_TARGETS if source_size > target.size_mb * BYTES_PER_MB
+        )
     return "Video" if video else "Audio", targets, ffmpeg
 
 
@@ -340,6 +362,55 @@ def convert_media(source, output, target, ffmpeg, stopping):
         raise ValueError("FFmpeg could not export this file. " + last_line(details))
 
 
+def compress_video(source, output, size_mb, ffmpeg, stopping):
+    limit = size_mb * BYTES_PER_MB
+    if source.stat().st_size <= limit:
+        raise ValueError(f"The video already fits within {size_mb} MB.")
+    audio, video, duration = media_info(ffmpeg, source, stopping)
+    if not video or not duration:
+        raise ValueError("Could not determine the video's duration for compression.")
+
+    # Leave room for the MP4 container and for encoder bitrate variance.
+    total_rate = int(limit * 8 * 0.96 / duration)
+    audio_rate = min(128_000, max(24_000, total_rate // 6)) if audio else 0
+    video_rate = total_rate - audio_rate
+    audio_options = (
+        ["-map", "0:a:0", "-c:a", "aac", "-b:a", str(audio_rate), "-ac", "2"] if audio else ["-an"]
+    )
+
+    for attempt in range(2):
+        if video_rate < 32_000:
+            break
+        # Lower the resolution when the bitrate cannot support the source dimensions.
+        max_edge = next((edge for rate, edge in (
+            (120_000, 426), (400_000, 854), (1_000_000, 1280), (2_500_000, 1920),
+        ) if video_rate < rate), None)
+        resize = (
+            f"scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease,"
+            if max_edge else ""
+        )
+        passlog = output.parent / f"compression-{attempt}"
+        command = ffmpeg_input(ffmpeg, source) + [
+            "-map", "0:V:0", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-vf", resize + "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium",
+            "-b:v", str(video_rate), "-passlogfile", str(passlog), "-y",
+        ]
+        for pass_number, options in enumerate((
+            ["-an", "-f", "null", os.devnull],
+            [*audio_options, "-movflags", "+faststart", str(output)],
+        ), start=1):
+            code, details = run_tool(command + ["-pass", str(pass_number), *options], stopping, 3600)
+            if code:
+                raise ValueError("FFmpeg could not compress this video. " + last_line(details))
+        actual = output.stat().st_size
+        if actual <= limit:
+            return
+        video_rate -= int((actual - limit * 0.96) * 8 / duration)
+
+    raise ValueError(f"Could not fit this video's full duration within {size_mb} MB. Try a larger size.")
+
+
 def archive_name(raw):
     path = PurePosixPath(raw.replace("\\", "/"))
     if path.is_absolute() or ".." in path.parts or any(":" in part for part in path.parts):
@@ -405,7 +476,10 @@ def convert(source, family, target, engine, stopping):
         elif family == "PDF":
             output = convert_pdf(source, output, target, stopping)
         elif family in {"Video", "Audio"}:
-            convert_media(source, output, target, engine, stopping)
+            if target.size_mb:
+                compress_video(source, output, target.size_mb, engine, stopping)
+            else:
+                convert_media(source, output, target, engine, stopping)
         elif family == "Archive":
             convert_archive(source, output, target, engine, stopping)
         else:

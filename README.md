@@ -26,6 +26,8 @@ The installer updates the existing plugin in `%APPDATA%\Fenn\plugins\drop-to-con
 
 Each output is saved beside the original as `name-converted.ext`. If the name already exists, the plugin adds a numeric suffix. PDF page images are saved in their own folder. The plugin does not upload files.
 
+For videos, **Compress to MP4** offers 50 MB, 20 MB, and 10 MB limits when the original is larger than the selected limit. Compression keeps the full clip and may reduce resolution and quality to fit. Very long clips may require a larger size.
+
 ## Network and setup
 
 - **Set up Drop-to-Convert** downloads pinned binary packages for Pillow, PDFium, and imageio-ffmpeg from PyPI (`pypi.org` and its file host `files.pythonhosted.org`). If Python is missing, Windows Package Manager uses the `winget` community source and the Python.org installer for `Python.Python.3.13`.
